@@ -1,0 +1,15 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Jupyter temporary checkpoints
+.ipynb_checkpoints/
+
+# Private local study materials (never bundled with public notebook)
+study_notes/
+
+# OS artifacts
+.DS_Store
+Thumbs.db

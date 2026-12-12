@@ -1,0 +1,297 @@
+"""End-to-end verification harness for the CMPE464 Telco Customer Churn notebook.
+
+Executes the public Colab notebook from top to bottom in a fresh Jupyter kernel
+(mirroring Google Colab's "Restart session and run all") and audits deliverable
+contracts: zero uncaught exceptions, 100% English content (zero Cyrillic),
+absence of local paths or credentials, course header completeness, deterministic
+cleanup, and exact stratified 70/15/15 split integrity.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import copy
+import re
+import sys
+from pathlib import Path
+
+import nbclient
+import nbformat
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+NOTEBOOK_PATH = REPO_ROOT / "CMPE464_Telco_Customer_Churn.ipynb"
+
+CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
+
+FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Windows drive path", re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]")),
+    ("Unix user home path", re.compile(r"/(?:Users|home)/")),
+    ("Desktop path reference", re.compile(r"\bDesktop[/\\]", re.IGNORECASE)),
+    ("file URI", re.compile(r"file://", re.IGNORECASE)),
+    ("Google Drive mount", re.compile(r"drive\.mount\s*\(")),
+    ("Colab manual file upload", re.compile(r"files\.upload\s*\(")),
+    ("Kaggle credentials", re.compile(r"kaggle\.json|KAGGLE_USERNAME|KAGGLE_KEY", re.IGNORECASE)),
+    ("Private API key/token", re.compile(r"\b(?:API_KEY|SECRET_KEY|ghp_[A-Za-z0-9]+|sk-[A-Za-z0-9]+)\b")),
+    ("Private study directory reference", re.compile(r"\bstudy_notes\b", re.IGNORECASE)),
+]
+
+ALLOWED_COLAB_IMPORTS: frozenset[str] = frozenset(
+    {
+        # Python standard library
+        "collections",
+        "math",
+        "os",
+        "pathlib",
+        "random",
+        "re",
+        "sys",
+        "typing",
+        "warnings",
+        # Preinstalled Google Colab scientific / ML stack
+        "IPython",
+        "keras",
+        "matplotlib",
+        "numpy",
+        "pandas",
+        "scipy",
+        "seaborn",
+        "sklearn",
+        "tensorflow",
+        "xgboost",
+    }
+)
+
+SPLIT_ROW_RE = re.compile(
+    r"^\s*\d+\s+(Train|Validation|Test)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s*$",
+    re.MULTILINE,
+)
+TOTAL_CLEANED_RE = re.compile(r"Cleaned dataset rows:\s*(\d+)")
+MISSING_TOTAL_CHARGES_RE = re.compile(r"Missing TotalCharges after numeric parsing:\s*(\d+)")
+DUPLICATE_RECORDS_RE = re.compile(r"Exact duplicate customer records:\s*(\d+)")
+
+
+def strip_outputs(nb: nbformat.NotebookNode) -> nbformat.NotebookNode:
+    """Return a deep copy of a notebook with all cached outputs and counts cleared."""
+    clean_nb = copy.deepcopy(nb)
+    for cell in clean_nb.cells:
+        if cell.cell_type == "code":
+            cell["outputs"] = []
+            cell["execution_count"] = None
+    return clean_nb
+
+
+def execute_notebook_fresh(
+    notebook_path: Path = NOTEBOOK_PATH,
+    timeout: int = 300,
+) -> nbformat.NotebookNode:
+    """Execute a notebook from top to bottom in a fresh Jupyter kernel."""
+    if not notebook_path.exists():
+        raise FileNotFoundError(f"Public notebook not found at {notebook_path}")
+
+    raw_nb = nbformat.read(notebook_path, as_version=4)
+    fresh_nb = strip_outputs(raw_nb)
+
+    if sys.platform == "win32" and hasattr(asyncio, "WindowsSelectorEventLoopPolicy"):
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+    client = nbclient.NotebookClient(
+        fresh_nb,
+        timeout=timeout,
+        kernel_name="python3",
+        resources={"metadata": {"path": str(notebook_path.parent)}},
+    )
+    return client.execute()
+
+
+def collect_output_text(cell: nbformat.NotebookNode) -> str:
+    """Extract all textual output rendered by a single code cell."""
+    chunks: list[str] = []
+    for output in cell.get("outputs", []):
+        output_type = output.get("output_type")
+        if output_type == "stream":
+            chunks.append(str(output.get("text", "")))
+        elif output_type in {"execute_result", "display_data"}:
+            data = output.get("data", {})
+            for mime_type in ("text/plain", "text/html", "text/markdown"):
+                if mime_type in data:
+                    chunks.append(str(data[mime_type]))
+        elif output_type == "error":
+            chunks.append(str(output.get("ename", "")))
+            chunks.append(str(output.get("evalue", "")))
+            chunks.extend(str(line) for line in output.get("traceback", []))
+    return "\n".join(chunks)
+
+
+def collect_all_notebook_text(nb: nbformat.NotebookNode) -> list[tuple[str, str]]:
+    """Return (location, text) pairs covering all cell sources and outputs."""
+    items: list[tuple[str, str]] = []
+    for idx, cell in enumerate(nb.cells):
+        items.append((f"cell[{idx}].source ({cell.cell_type})", str(cell.source)))
+        if cell.cell_type == "code":
+            out_text = collect_output_text(cell)
+            if out_text:
+                items.append((f"cell[{idx}].outputs", out_text))
+    return items
+
+
+@pytest.fixture(scope="module")
+def executed_notebook() -> nbformat.NotebookNode:
+    """Execute the public notebook once in a cold kernel for all contract tests."""
+    return execute_notebook_fresh(NOTEBOOK_PATH)
+
+
+def test_notebook_executes_cleanly_top_to_bottom(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Every code cell executes in order with zero error outputs."""
+    code_cells = [c for c in executed_notebook.cells if c.cell_type == "code"]
+    assert len(code_cells) > 0, "Notebook must contain executable code cells."
+
+    for idx, cell in enumerate(code_cells, start=1):
+        assert cell.execution_count == idx, (
+            f"Code cell {idx} did not execute sequentially (got {cell.execution_count})."
+        )
+        errors = [o for o in cell.outputs if o.get("output_type") == "error"]
+        assert not errors, f"Code cell {idx} produced error outputs: {errors}"
+
+
+def test_zero_cyrillic_anywhere_in_public_notebook(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Public notebook contains strictly English text (no Cyrillic in source or outputs)."""
+    violations: list[str] = []
+    for location, text in collect_all_notebook_text(executed_notebook):
+        match = CYRILLIC_RE.search(text)
+        if match:
+            violations.append(f"{location}: found Cyrillic char {match.group(0)!r}")
+    assert not violations, "Cyrillic text detected in public notebook:\n" + "\n".join(violations)
+
+
+def test_no_local_paths_api_keys_or_private_study_references(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Notebook has no local desktop paths, API credentials, or private study note references."""
+    violations: list[str] = []
+    for location, text in collect_all_notebook_text(executed_notebook):
+        for label, pattern in FORBIDDEN_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                violations.append(f"{location}: forbidden {label} ({match.group(0)!r})")
+    assert not violations, "Forbidden patterns detected:\n" + "\n".join(violations)
+
+
+def test_course_header_and_problem_statement(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Opening Markdown header includes CMPE464, Student placeholders, and churn problem statement."""
+    assert executed_notebook.cells, "Notebook must not be empty."
+    first_cell = executed_notebook.cells[0]
+    assert first_cell.cell_type == "markdown", "First cell must be a Markdown header cell."
+
+    header_text = str(first_cell.source)
+    assert "CMPE464" in header_text, "Header must include course identifier CMPE464."
+    assert "Student Name" in header_text, "Header must include an explicit Student Name placeholder."
+    assert "Student ID" in header_text, "Header must include an explicit Student ID placeholder."
+
+    all_markdown = "\n".join(
+        str(c.source) for c in executed_notebook.cells if c.cell_type == "markdown"
+    ).lower()
+    assert "churn" in all_markdown, "Markdown must present the customer churn problem statement."
+    assert "binary classification" in all_markdown, (
+        "Problem statement must frame Telco Customer Churn as a binary classification task."
+    )
+
+
+def test_public_url_loading_and_standard_colab_packages(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Data loads from a public HTTPS URL using only standard Colab packages."""
+    code_sources = [str(c.source) for c in executed_notebook.cells if c.cell_type == "code"]
+    joined_code = "\n".join(code_sources)
+
+    assert "https://" in joined_code, "Dataset must be loaded from a public HTTPS URL."
+    assert "pip install" not in joined_code.lower(), (
+        "Notebook must rely on standard Colab packages without extra pip installs."
+    )
+
+    imported_roots: set[str] = set()
+    for src in code_sources:
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported_roots.add(alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_roots.add(node.module.split(".")[0])
+
+    unexpected = sorted(imported_roots - ALLOWED_COLAB_IMPORTS)
+    assert not unexpected, f"Unexpected non-Colab imports detected: {unexpected}"
+
+
+def test_deterministic_cleanup_and_stratified_split_contract(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Deterministic cleanup and stratified 70/15/15 split match dataset invariants."""
+    all_outputs = "\n".join(
+        collect_output_text(c) for c in executed_notebook.cells if c.cell_type == "code"
+    )
+
+    total_match = TOTAL_CLEANED_RE.search(all_outputs)
+    assert total_match is not None, "Expected cleaned dataset row count summary in notebook output."
+    total_rows = int(total_match.group(1))
+    assert total_rows == 7043, f"Expected 7,043 cleaned customer records, got {total_rows}."
+
+    missing_tc_match = MISSING_TOTAL_CHARGES_RE.search(all_outputs)
+    assert missing_tc_match is not None, "Expected TotalCharges missing-value count in output."
+    assert int(missing_tc_match.group(1)) == 11, (
+        f"Expected 11 parsed NaN values in TotalCharges, got {missing_tc_match.group(1)}."
+    )
+
+    dup_match = DUPLICATE_RECORDS_RE.search(all_outputs)
+    assert dup_match is not None, "Expected duplicate customer record audit in output."
+    assert int(dup_match.group(1)) == 0, (
+        f"Expected 0 exact duplicate customer records, got {dup_match.group(1)}."
+    )
+
+    split_matches = SPLIT_ROW_RE.findall(all_outputs)
+    parsed_splits = {
+        name: {
+            "rows": int(rows),
+            "pct": float(pct),
+            "neg": int(neg),
+            "pos": int(pos),
+            "pos_rate": float(pos_rate),
+        }
+        for name, rows, pct, neg, pos, pos_rate in split_matches
+    }
+    assert set(parsed_splits.keys()) == {"Train", "Validation", "Test"}, (
+        f"Expected Train, Validation, and Test split rows in output; found {parsed_splits}."
+    )
+
+    split_total = sum(s["rows"] for s in parsed_splits.values())
+    assert split_total == total_rows, (
+        f"Split counts sum to {split_total}, expected {total_rows}."
+    )
+
+    expected_ratios = {"Train": 70.0, "Validation": 15.0, "Test": 15.0}
+    total_pos = sum(s["pos"] for s in parsed_splits.values())
+    total_neg = sum(s["neg"] for s in parsed_splits.values())
+    assert total_pos == 1869 and total_neg == 5174, (
+        f"Unexpected overall class counts: pos={total_pos}, neg={total_neg}."
+    )
+
+    overall_pos_rate = (total_pos / total_rows) * 100.0
+    for split_name, expected_pct in expected_ratios.items():
+        stats = parsed_splits[split_name]
+        assert stats["neg"] + stats["pos"] == stats["rows"], (
+            f"{split_name} class counts do not sum to split size."
+        )
+        assert abs(stats["pct"] - expected_pct) < 0.2, (
+            f"{split_name} share {stats['pct']}% deviates from expected {expected_pct}%."
+        )
+        assert abs(stats["pos_rate"] - overall_pos_rate) < 0.5, (
+            f"{split_name} churn rate {stats['pos_rate']}% is not properly stratified "
+            f"(overall {overall_pos_rate:.2f}%)."
+        )
