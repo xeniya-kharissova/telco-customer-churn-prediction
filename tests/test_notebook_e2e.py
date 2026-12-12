@@ -70,6 +70,10 @@ SPLIT_ROW_RE = re.compile(
 TOTAL_CLEANED_RE = re.compile(r"Cleaned dataset rows:\s*(\d+)")
 MISSING_TOTAL_CHARGES_RE = re.compile(r"Missing TotalCharges after numeric parsing:\s*(\d+)")
 DUPLICATE_RECORDS_RE = re.compile(r"Exact duplicate customer records:\s*(\d+)")
+ZERO_TENURE_MISSING_RE = re.compile(r"Missing TotalCharges rows with tenure == 0:\s*(\d+)\s*/\s*(\d+)")
+PROCESSED_MATRIX_RE = re.compile(
+    r"Processed\s+(Train|Validation|Test)\s+matrix:\s*\((\d+),\s*(\d+)\)\s*\|\s*NaN:\s*(\d+)"
+)
 
 
 def strip_outputs(nb: nbformat.NotebookNode) -> nbformat.NotebookNode:
@@ -230,13 +234,30 @@ def test_public_url_loading_and_standard_colab_packages(
     assert not unexpected, f"Unexpected non-Colab imports detected: {unexpected}"
 
 
+def collect_all_code_outputs(nb: nbformat.NotebookNode) -> str:
+    """Return concatenated textual outputs across all code cells."""
+    return "\n".join(collect_output_text(c) for c in nb.cells if c.cell_type == "code")
+
+
+def collect_image_outputs(nb: nbformat.NotebookNode) -> list[str]:
+    """Return all non-empty base64 PNG payloads rendered across notebook code cells."""
+    images: list[str] = []
+    for cell in nb.cells:
+        if cell.cell_type != "code":
+            continue
+        for output in cell.get("outputs", []):
+            if output.get("output_type") in {"display_data", "execute_result"}:
+                png_data = output.get("data", {}).get("image/png")
+                if isinstance(png_data, str) and len(png_data.strip()) > 0:
+                    images.append(png_data)
+    return images
+
+
 def test_deterministic_cleanup_and_stratified_split_contract(
     executed_notebook: nbformat.NotebookNode,
 ) -> None:
     """Deterministic cleanup and stratified 70/15/15 split match dataset invariants."""
-    all_outputs = "\n".join(
-        collect_output_text(c) for c in executed_notebook.cells if c.cell_type == "code"
-    )
+    all_outputs = collect_all_code_outputs(executed_notebook)
 
     total_match = TOTAL_CLEANED_RE.search(all_outputs)
     assert total_match is not None, "Expected cleaned dataset row count summary in notebook output."
@@ -295,3 +316,85 @@ def test_deterministic_cleanup_and_stratified_split_contract(
             f"{split_name} churn rate {stats['pos_rate']}% is not properly stratified "
             f"(overall {overall_pos_rate:.2f}%)."
         )
+
+
+def test_section1_eda_audit_and_outlier_inspection(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Section 1 verifies TotalCharges missingness vs tenure==0 and documents IQR outlier inspection."""
+    all_outputs = collect_all_code_outputs(executed_notebook)
+    all_markdown = "\n".join(
+        str(c.source) for c in executed_notebook.cells if c.cell_type == "markdown"
+    ).lower()
+
+    zero_tenure_match = ZERO_TENURE_MISSING_RE.search(all_outputs)
+    assert zero_tenure_match is not None, (
+        "Expected missing TotalCharges vs tenure == 0 verification in notebook output."
+    )
+    assert int(zero_tenure_match.group(1)) == 11 and int(zero_tenure_match.group(2)) == 11, (
+        f"Expected all 11 missing TotalCharges rows to have tenure == 0, got {zero_tenure_match.group(0)}."
+    )
+
+    for col in ("tenure", "MonthlyCharges", "TotalCharges"):
+        assert col in all_outputs, f"Expected numeric summary/outlier inspection output for {col}."
+
+    assert "iqr" in all_markdown and "outlier" in all_markdown, (
+        "Markdown must explain the IQR outlier inspection and handling decision."
+    )
+    assert "duplicate" in all_markdown, (
+        "Markdown must summarize the duplicate audit findings."
+    )
+
+
+def test_section1_renders_non_empty_eda_plots(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Section 1 renders at least three non-empty embedded EDA plots (outliers, categorical, numeric)."""
+    images = collect_image_outputs(executed_notebook)
+    assert len(images) >= 3, (
+        f"Expected at least 3 rendered EDA plots (image/png), found {len(images)}."
+    )
+
+
+def test_section1_feature_engineering_and_leakage_free_preprocessing(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Section 1 engineers business features and produces leakage-free processed split matrices."""
+    code_sources = [str(c.source) for c in executed_notebook.cells if c.cell_type == "code"]
+    joined_code = "\n".join(code_sources)
+    all_outputs = collect_all_code_outputs(executed_notebook)
+
+    # Verify leakage-free fitting discipline and unseen-category safety
+    assert 'handle_unknown="ignore"' in joined_code or "handle_unknown='ignore'" in joined_code, (
+        "Categorical encoder must safely handle unseen categories via handle_unknown='ignore'."
+    )
+    assert not re.search(r"\.fit(?:_transform)?\s*\(\s*X_(?:val|test)", joined_code), (
+        "Data leakage detected: preprocessor must never be fitted on validation or test splits."
+    )
+
+    # Verify engineered business features are reported in outputs
+    assert "Engineered features added:" in all_outputs, (
+        "Expected engineered business features summary in Section 1 output."
+    )
+
+    # Verify processed matrices across all three splits have matching columns and zero NaNs
+    matrix_matches = PROCESSED_MATRIX_RE.findall(all_outputs)
+    parsed_matrices = {
+        name: {"rows": int(rows), "cols": int(cols), "nans": int(nans)}
+        for name, rows, cols, nans in matrix_matches
+    }
+    assert set(parsed_matrices.keys()) == {"Train", "Validation", "Test"}, (
+        f"Expected processed matrix summaries for Train, Validation, and Test; found {parsed_matrices}."
+    )
+
+    assert parsed_matrices["Train"]["rows"] == 4930
+    assert parsed_matrices["Validation"]["rows"] == 1056
+    assert parsed_matrices["Test"]["rows"] == 1057
+
+    col_counts = {stats["cols"] for stats in parsed_matrices.values()}
+    assert len(col_counts) == 1, f"Inconsistent column counts across splits: {parsed_matrices}"
+    n_cols = next(iter(col_counts))
+    assert n_cols > 22, f"Expected expanded one-hot + engineered feature matrix, got {n_cols} cols."
+
+    for split_name, stats in parsed_matrices.items():
+        assert stats["nans"] == 0, f"Remaining NaN values found in {split_name}: {stats['nans']}"
