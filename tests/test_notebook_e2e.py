@@ -74,6 +74,12 @@ ZERO_TENURE_MISSING_RE = re.compile(r"Missing TotalCharges rows with tenure == 0
 SELECTED_FEATURES_SUMMARY_RE = re.compile(
     r"Selected features retained:\s*(\d+)\s*/\s*(\d+)\s*\(pruned\s*(\d+)\s+near-zero-signal features\)"
 )
+XGB_SCALE_POS_WEIGHT_RE = re.compile(r"Training scale_pos_weight:\s*([\d.]+)")
+XGB_CONFIG_COUNT_RE = re.compile(r"XGBoost tuning configurations evaluated:\s*(\d+)")
+XGB_BEST_VAL_AUC_RE = re.compile(r"Best XGBoost validation ROC-AUC:\s*([\d.]+)")
+XGB_BEST_THRESHOLD_RE = re.compile(
+    r"Best XGBoost validation threshold:\s*([\d.]+)\s*\|\s*Val F1:\s*([\d.]+)\s*\|\s*Val Precision:\s*([\d.]+)\s*\|\s*Val Recall:\s*([\d.]+)"
+)
 
 
 def strip_outputs(nb: nbformat.NotebookNode) -> nbformat.NotebookNode:
@@ -409,9 +415,11 @@ def test_section1_feature_engineering_and_leakage_free_preprocessing(
 
 
 def get_section_cells(
-    nb: nbformat.NotebookNode, section_marker: str
+    nb: nbformat.NotebookNode,
+    section_marker: str,
+    stop_pattern: str = r"^##\s+section\s+\d+",
 ) -> list[nbformat.NotebookNode]:
-    """Return cells belonging to the section starting at section_marker up to the next '## section' header."""
+    """Return cells from section_marker up to the next matching boundary heading."""
     marker_lower = section_marker.lower()
     start_idx: int | None = None
     for idx, cell in enumerate(nb.cells):
@@ -421,10 +429,11 @@ def get_section_cells(
     if start_idx is None:
         raise AssertionError(f"Could not find Markdown section matching {section_marker!r}.")
 
+    boundary_re = re.compile(stop_pattern, re.IGNORECASE | re.MULTILINE)
     end_idx = len(nb.cells)
     for idx in range(start_idx + 1, len(nb.cells)):
         cell = nb.cells[idx]
-        if cell.cell_type == "markdown" and re.search(r"(?m)^##\s+section\s+\d+", str(cell.source), re.IGNORECASE):
+        if cell.cell_type == "markdown" and boundary_re.search(str(cell.source)):
             end_idx = idx
             break
     return nb.cells[start_idx:end_idx]
@@ -507,4 +516,119 @@ def test_section2_selected_matrices_consistent_and_leakage_free(
     parsed_selected = parse_split_matrices(all_outputs, "Selected")
     assert parsed_selected["Train"]["cols"] == retained_count, (
         f"Selected column count ({parsed_selected['Train']['cols']}) != retained ({retained_count})."
+    )
+
+
+@pytest.fixture(scope="module")
+def section3a_cells(executed_notebook: nbformat.NotebookNode) -> list[nbformat.NotebookNode]:
+    """Return cells belonging to Section 3A (XGBoost), stopping before Section 3B or Section 4."""
+    return get_section_cells(
+        executed_notebook,
+        "### 3a",
+        stop_pattern=r"^(?:###\s+3b|##\s+section\s+\d+)",
+    )
+
+
+def test_section3a_xgboost_justification_imbalance_and_no_test_leakage(
+    executed_notebook: nbformat.NotebookNode,
+    section3a_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 3A justifies XGBoost, uses native class weighting, and never touches the test split."""
+    sec3a_markdown = "\n".join(
+        str(c.source) for c in section3a_cells if c.cell_type == "markdown"
+    ).lower()
+    sec3a_code = "\n".join(
+        str(c.source) for c in section3a_cells if c.cell_type == "code"
+    )
+    all_code = "\n".join(
+        str(c.source) for c in executed_notebook.cells if c.cell_type == "code"
+    )
+
+    assert "xgboost" in sec3a_markdown and "tabular" in sec3a_markdown, (
+        "Section 3A Markdown must justify XGBoost for this tabular binary classification dataset."
+    )
+    assert "scale_pos_weight" in sec3a_markdown, (
+        "Section 3A Markdown must document native imbalance weighting via scale_pos_weight."
+    )
+    assert "XGBClassifier" in sec3a_code, (
+        "Section 3A must train XGBoost using xgboost.XGBClassifier."
+    )
+    assert "scale_pos_weight" in sec3a_code, (
+        "Section 3A must pass training-derived scale_pos_weight to XGBClassifier."
+    )
+    assert "early_stopping_rounds" in sec3a_code, (
+        "Section 3A must configure early stopping monitored on the validation split."
+    )
+    assert not re.search(r"\b(?:SMOTE|ADASYN|imblearn)\b", all_code, re.IGNORECASE), (
+        "Synthetic oversampling (SMOTE/ADASYN) is out of scope and must not be used."
+    )
+    assert not re.search(r"\b(?:X_test|y_test)\w*\b", sec3a_code), (
+        "Data leakage detected: held-out test split must remain completely untouched in Section 3A."
+    )
+
+
+def test_section3a_xgboost_tuning_comparison_and_threshold_optimization(
+    section3a_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 3A tunes 4-6 XGBoost configs on validation and optimizes the validation threshold."""
+    sec3a_outputs = "\n".join(
+        collect_output_text(c) for c in section3a_cells if c.cell_type == "code"
+    )
+
+    weight_match = XGB_SCALE_POS_WEIGHT_RE.search(sec3a_outputs)
+    assert weight_match is not None, (
+        "Expected training-derived scale_pos_weight summary in Section 3A output."
+    )
+    scale_pos_weight = float(weight_match.group(1))
+    assert 2.70 <= scale_pos_weight <= 2.85, (
+        f"Expected scale_pos_weight near ~2.77 (neg/pos on train), got {scale_pos_weight}."
+    )
+
+    cfg_match = XGB_CONFIG_COUNT_RE.search(sec3a_outputs)
+    assert cfg_match is not None, (
+        "Expected count of evaluated XGBoost tuning configurations in Section 3A output."
+    )
+    n_configs = int(cfg_match.group(1))
+    assert 4 <= n_configs <= 6, (
+        f"Expected 4 to 6 XGBoost hyperparameter configurations, got {n_configs}."
+    )
+
+    auc_match = XGB_BEST_VAL_AUC_RE.search(sec3a_outputs)
+    assert auc_match is not None, (
+        "Expected best XGBoost validation ROC-AUC summary in Section 3A output."
+    )
+    best_val_auc = float(auc_match.group(1))
+    assert 0.80 <= best_val_auc <= 0.95, (
+        f"Best XGBoost validation ROC-AUC ({best_val_auc}) outside sane bounds [0.80, 0.95]."
+    )
+
+    thr_match = XGB_BEST_THRESHOLD_RE.search(sec3a_outputs)
+    assert thr_match is not None, (
+        "Expected best XGBoost validation threshold and metrics summary in Section 3A output."
+    )
+    best_threshold = float(thr_match.group(1))
+    val_f1 = float(thr_match.group(2))
+    val_precision = float(thr_match.group(3))
+    val_recall = float(thr_match.group(4))
+    assert 0.15 <= best_threshold <= 0.85, (
+        f"Chosen validation threshold ({best_threshold}) outside sane bounds [0.15, 0.85]."
+    )
+    for metric_name, metric_val in [
+        ("Val F1", val_f1),
+        ("Val Precision", val_precision),
+        ("Val Recall", val_recall),
+    ]:
+        assert 0.45 <= metric_val <= 0.95, (
+            f"Best XGBoost {metric_name} ({metric_val}) outside sane bounds [0.45, 0.95]."
+        )
+
+
+def test_section3a_xgboost_renders_learning_curve_and_feature_importance_plots(
+    section3a_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 3A renders both the logloss learning curve and top feature importances plots."""
+    sec3a_images = collect_image_outputs(section3a_cells)
+    assert len(sec3a_images) >= 2, (
+        f"Expected at least 2 rendered plots in Section 3A (learning curve + feature importances), "
+        f"found {len(sec3a_images)}."
     )
