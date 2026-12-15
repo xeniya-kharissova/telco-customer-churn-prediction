@@ -71,8 +71,8 @@ TOTAL_CLEANED_RE = re.compile(r"Cleaned dataset rows:\s*(\d+)")
 MISSING_TOTAL_CHARGES_RE = re.compile(r"Missing TotalCharges after numeric parsing:\s*(\d+)")
 DUPLICATE_RECORDS_RE = re.compile(r"Exact duplicate customer records:\s*(\d+)")
 ZERO_TENURE_MISSING_RE = re.compile(r"Missing TotalCharges rows with tenure == 0:\s*(\d+)\s*/\s*(\d+)")
-PROCESSED_MATRIX_RE = re.compile(
-    r"Processed\s+(Train|Validation|Test)\s+matrix:\s*\((\d+),\s*(\d+)\)\s*\|\s*NaN:\s*(\d+)"
+SELECTED_FEATURES_SUMMARY_RE = re.compile(
+    r"Selected features retained:\s*(\d+)\s*/\s*(\d+)\s*\(pruned\s*(\d+)\s+near-zero-signal features\)"
 )
 
 
@@ -239,10 +239,10 @@ def collect_all_code_outputs(nb: nbformat.NotebookNode) -> str:
     return "\n".join(collect_output_text(c) for c in nb.cells if c.cell_type == "code")
 
 
-def collect_image_outputs(nb: nbformat.NotebookNode) -> list[str]:
-    """Return all non-empty base64 PNG payloads rendered across notebook code cells."""
+def collect_image_outputs(cells: list[nbformat.NotebookNode]) -> list[str]:
+    """Return all non-empty base64 PNG payloads rendered across the given cells."""
     images: list[str] = []
-    for cell in nb.cells:
+    for cell in cells:
         if cell.cell_type != "code":
             continue
         for output in cell.get("outputs", []):
@@ -251,6 +251,31 @@ def collect_image_outputs(nb: nbformat.NotebookNode) -> list[str]:
                 if isinstance(png_data, str) and len(png_data.strip()) > 0:
                     images.append(png_data)
     return images
+
+
+def parse_split_matrices(all_outputs: str, prefix: str) -> dict[str, dict[str, int]]:
+    """Parse '<prefix> <Split> matrix: (rows, cols) | NaN: nans' summaries and verify invariants."""
+    pattern = re.compile(
+        rf"{re.escape(prefix)}\s+(Train|Validation|Test)\s+matrix:\s*\((\d+),\s*(\d+)\)\s*\|\s*NaN:\s*(\d+)"
+    )
+    matches = pattern.findall(all_outputs)
+    parsed = {
+        name: {"rows": int(rows), "cols": int(cols), "nans": int(nans)}
+        for name, rows, cols, nans in matches
+    }
+    assert set(parsed.keys()) == {"Train", "Validation", "Test"}, (
+        f"Expected {prefix.lower()} matrix summaries for Train, Validation, and Test; found {parsed}."
+    )
+    assert parsed["Train"]["rows"] == 4930
+    assert parsed["Validation"]["rows"] == 1056
+    assert parsed["Test"]["rows"] == 1057
+
+    col_counts = {stats["cols"] for stats in parsed.values()}
+    assert len(col_counts) == 1, f"Inconsistent {prefix.lower()} column counts across splits: {parsed}"
+
+    for split_name, stats in parsed.items():
+        assert stats["nans"] == 0, f"Remaining NaN values found in {prefix.lower()} {split_name}: {stats['nans']}"
+    return parsed
 
 
 def test_deterministic_cleanup_and_stratified_split_contract(
@@ -350,7 +375,7 @@ def test_section1_renders_non_empty_eda_plots(
     executed_notebook: nbformat.NotebookNode,
 ) -> None:
     """Section 1 renders at least three non-empty embedded EDA plots (outliers, categorical, numeric)."""
-    images = collect_image_outputs(executed_notebook)
+    images = collect_image_outputs(executed_notebook.cells)
     assert len(images) >= 3, (
         f"Expected at least 3 rendered EDA plots (image/png), found {len(images)}."
     )
@@ -378,23 +403,108 @@ def test_section1_feature_engineering_and_leakage_free_preprocessing(
     )
 
     # Verify processed matrices across all three splits have matching columns and zero NaNs
-    matrix_matches = PROCESSED_MATRIX_RE.findall(all_outputs)
-    parsed_matrices = {
-        name: {"rows": int(rows), "cols": int(cols), "nans": int(nans)}
-        for name, rows, cols, nans in matrix_matches
-    }
-    assert set(parsed_matrices.keys()) == {"Train", "Validation", "Test"}, (
-        f"Expected processed matrix summaries for Train, Validation, and Test; found {parsed_matrices}."
-    )
-
-    assert parsed_matrices["Train"]["rows"] == 4930
-    assert parsed_matrices["Validation"]["rows"] == 1056
-    assert parsed_matrices["Test"]["rows"] == 1057
-
-    col_counts = {stats["cols"] for stats in parsed_matrices.values()}
-    assert len(col_counts) == 1, f"Inconsistent column counts across splits: {parsed_matrices}"
-    n_cols = next(iter(col_counts))
+    parsed_matrices = parse_split_matrices(all_outputs, "Processed")
+    n_cols = parsed_matrices["Train"]["cols"]
     assert n_cols > 22, f"Expected expanded one-hot + engineered feature matrix, got {n_cols} cols."
 
-    for split_name, stats in parsed_matrices.items():
-        assert stats["nans"] == 0, f"Remaining NaN values found in {split_name}: {stats['nans']}"
+
+def get_section_cells(
+    nb: nbformat.NotebookNode, section_marker: str
+) -> list[nbformat.NotebookNode]:
+    """Return cells belonging to the section starting at section_marker up to the next '## section' header."""
+    marker_lower = section_marker.lower()
+    start_idx: int | None = None
+    for idx, cell in enumerate(nb.cells):
+        if cell.cell_type == "markdown" and marker_lower in str(cell.source).lower():
+            start_idx = idx
+            break
+    if start_idx is None:
+        raise AssertionError(f"Could not find Markdown section matching {section_marker!r}.")
+
+    end_idx = len(nb.cells)
+    for idx in range(start_idx + 1, len(nb.cells)):
+        cell = nb.cells[idx]
+        if cell.cell_type == "markdown" and re.search(r"(?m)^##\s+section\s+\d+", str(cell.source), re.IGNORECASE):
+            end_idx = idx
+            break
+    return nb.cells[start_idx:end_idx]
+
+
+def test_section2_feature_selection_narrative_and_no_pca(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Section 2 documents Pearson collinearity, Mutual Information pruning, and why PCA is avoided."""
+    sec2_cells = get_section_cells(executed_notebook, "## section 2")
+    sec2_markdown = "\n".join(
+        str(c.source) for c in sec2_cells if c.cell_type == "markdown"
+    ).lower()
+    sec2_code = "\n".join(
+        str(c.source) for c in sec2_cells if c.cell_type == "code"
+    )
+    all_code = "\n".join(str(c.source) for c in executed_notebook.cells if c.cell_type == "code")
+
+    assert "pearson" in sec2_markdown and "correlation" in sec2_markdown, (
+        "Section 2 Markdown must explain Pearson correlation analysis."
+    )
+    for col in ("tenure", "monthlycharges", "totalcharges"):
+        assert col in sec2_markdown, (
+            f"Section 2 Markdown must explicitly discuss collinearity involving {col}."
+        )
+    assert "mutual information" in sec2_markdown, (
+        "Section 2 Markdown must explain Mutual Information feature ranking."
+    )
+    assert "pca" in sec2_markdown and "interpretability" in sec2_markdown, (
+        "Section 2 Markdown must justify why feature selection was preferred over PCA for interpretability."
+    )
+
+    assert "mutual_info_classif" in sec2_code, (
+        "Section 2 must compute Mutual Information via sklearn.feature_selection.mutual_info_classif."
+    )
+    assert not re.search(r"\bPCA\b", all_code), (
+        "PCA must not be introduced into the main predictive pipeline."
+    )
+    assert not re.search(
+        r"mutual_info_classif\s*\([^)]*(?:X_val|X_test|y_val|y_test)",
+        sec2_code,
+    ), "Data leakage detected: Mutual Information must be computed strictly on the training split."
+
+
+def test_section2_renders_correlation_and_mutual_information_plots(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Section 2 renders both the Pearson correlation heatmap and the Mutual Information bar chart."""
+    sec2_cells = get_section_cells(executed_notebook, "## section 2")
+    sec2_images = collect_image_outputs(sec2_cells)
+
+    assert len(sec2_images) >= 2, (
+        f"Expected at least 2 rendered plots in Section 2 (heatmap + MI bar chart), found {len(sec2_images)}."
+    )
+
+
+def test_section2_selected_matrices_consistent_and_leakage_free(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Selected feature subset is applied consistently across train, validation, and test splits."""
+    all_outputs = collect_all_code_outputs(executed_notebook)
+
+    processed_cols = parse_split_matrices(all_outputs, "Processed")["Train"]["cols"]
+
+    summary_match = SELECTED_FEATURES_SUMMARY_RE.search(all_outputs)
+    assert summary_match is not None, (
+        "Expected Section 2 feature retention/pruning summary in notebook output."
+    )
+    retained_count = int(summary_match.group(1))
+    total_count = int(summary_match.group(2))
+    pruned_count = int(summary_match.group(3))
+    assert total_count == processed_cols, (
+        f"Feature selection total ({total_count}) does not match processed columns ({processed_cols})."
+    )
+    assert retained_count + pruned_count == total_count, (
+        f"Retained ({retained_count}) + pruned ({pruned_count}) != total ({total_count})."
+    )
+    assert retained_count > 0, "At least one feature must be retained after feature selection."
+
+    parsed_selected = parse_split_matrices(all_outputs, "Selected")
+    assert parsed_selected["Train"]["cols"] == retained_count, (
+        f"Selected column count ({parsed_selected['Train']['cols']}) != retained ({retained_count})."
+    )
