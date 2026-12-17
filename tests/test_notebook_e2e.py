@@ -88,6 +88,14 @@ MLP_BEST_VAL_AUC_RE = re.compile(r"Best MLP validation ROC-AUC:\s*([\d.]+)")
 MLP_BEST_THRESHOLD_RE = re.compile(
     r"Best MLP validation threshold:\s*([\d.]+)\s*\|\s*Val F1:\s*([\d.]+)\s*\|\s*Val Precision:\s*([\d.]+)\s*\|\s*Val Recall:\s*([\d.]+)"
 )
+TEST_EVAL_RE = re.compile(
+    r"Test Evaluation\s*\|\s*(XGBoost|Keras MLP)\s*\|\s*Threshold:\s*([\d.]+)\s*\|\s*"
+    r"Accuracy:\s*([\d.]+)\s*\|\s*Precision:\s*([\d.]+)\s*\|\s*Recall:\s*([\d.]+)\s*\|\s*"
+    r"F1:\s*([\d.]+)\s*\|\s*ROC-AUC:\s*([\d.]+)"
+)
+TEST_CM_RE = re.compile(
+    r"(XGBoost|Keras MLP)\s+Test Confusion Matrix\s*->\s*TN:\s*(\d+)\s*\|\s*FP:\s*(\d+)\s*\|\s*FN:\s*(\d+)\s*\|\s*TP:\s*(\d+)"
+)
 
 
 def strip_outputs(nb: nbformat.NotebookNode) -> nbformat.NotebookNode:
@@ -770,4 +778,194 @@ def test_section3b_mlp_renders_learning_curve_plots(
     sec3b_images = collect_image_outputs(section3b_cells)
     assert len(sec3b_images) >= 1, (
         f"Expected at least 1 rendered learning-curve figure in Section 3B, found {len(sec3b_images)}."
+    )
+
+
+@pytest.fixture(scope="module")
+def section4_cells(executed_notebook: nbformat.NotebookNode) -> list[nbformat.NotebookNode]:
+    """Return cells belonging to Section 4 (Single-Pass Test Evaluation & Discussion)."""
+    return get_section_cells(executed_notebook, "## section 4")
+
+
+def test_section4_single_pass_test_evaluation_and_summary_metrics(
+    executed_notebook: nbformat.NotebookNode,
+    section3a_cells: list[nbformat.NotebookNode],
+    section3b_cells: list[nbformat.NotebookNode],
+    section4_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 4 evaluates both frozen models once on test using fixed validation thresholds."""
+    sec4_code = "\n".join(str(c.source) for c in section4_cells if c.cell_type == "code")
+    sec4_outputs = "\n".join(
+        collect_output_text(c) for c in section4_cells if c.cell_type == "code"
+    )
+    sec3a_outputs = "\n".join(
+        collect_output_text(c) for c in section3a_cells if c.cell_type == "code"
+    )
+    sec3b_outputs = "\n".join(
+        collect_output_text(c) for c in section3b_cells if c.cell_type == "code"
+    )
+
+    # Ensure single-pass evaluation: no model fitting or threshold sweeps on the test split
+    assert not re.search(r"\.fit\s*\(", sec4_code), (
+        "Data leakage detected: models must never be fitted or refitted in Section 4."
+    )
+    assert "best_xgb_threshold" in sec4_code and "best_mlp_threshold" in sec4_code, (
+        "Section 4 must apply the frozen validation-selected thresholds from Section 3."
+    )
+    assert sec4_code.count("best_xgb_model.predict_proba(") == 1, (
+        "XGBoost must be evaluated exactly once on the held-out test split."
+    )
+    assert sec4_code.count("best_mlp_model.predict(") == 1, (
+        "Keras MLP must be evaluated exactly once on the held-out test split."
+    )
+
+    # Verify frozen thresholds match Section 3A / 3B validation-selected thresholds
+    xgb_val_thr_match = XGB_BEST_THRESHOLD_RE.search(sec3a_outputs)
+    mlp_val_thr_match = MLP_BEST_THRESHOLD_RE.search(sec3b_outputs)
+    assert xgb_val_thr_match is not None and mlp_val_thr_match is not None
+    expected_thresholds = {
+        "XGBoost": float(xgb_val_thr_match.group(1)),
+        "Keras MLP": float(mlp_val_thr_match.group(1)),
+    }
+
+    eval_matches = TEST_EVAL_RE.findall(sec4_outputs)
+    parsed_evals = {
+        model_name: {
+            "threshold": float(thr),
+            "accuracy": float(acc),
+            "precision": float(prec),
+            "recall": float(rec),
+            "f1": float(f1),
+            "roc_auc": float(auc),
+        }
+        for model_name, thr, acc, prec, rec, f1, auc in eval_matches
+    }
+    assert set(parsed_evals.keys()) == {"XGBoost", "Keras MLP"}, (
+        f"Expected Section 4 test metrics for both XGBoost and Keras MLP; found {parsed_evals}."
+    )
+
+    for model_name, metrics in parsed_evals.items():
+        assert abs(metrics["threshold"] - expected_thresholds[model_name]) < 1e-6, (
+            f"{model_name} test threshold ({metrics['threshold']}) does not match "
+            f"validation-selected threshold ({expected_thresholds[model_name]})."
+        )
+        assert 0.80 <= metrics["roc_auc"] <= 0.95, (
+            f"{model_name} Test ROC-AUC ({metrics['roc_auc']}) outside sane bounds [0.80, 0.95]."
+        )
+        assert 0.65 <= metrics["accuracy"] <= 0.90, (
+            f"{model_name} Test Accuracy ({metrics['accuracy']}) outside sane bounds [0.65, 0.90]."
+        )
+        for metric_key in ("precision", "recall", "f1"):
+            assert 0.45 <= metrics[metric_key] <= 0.95, (
+                f"{model_name} Test {metric_key} ({metrics[metric_key]}) outside sane bounds [0.45, 0.95]."
+            )
+
+    # Verify confusion matrix totals match exact held-out test split counts
+    all_outputs = collect_all_code_outputs(executed_notebook)
+    split_matches = {
+        name: (int(rows), int(neg), int(pos))
+        for name, rows, _pct, neg, pos, _rate in SPLIT_ROW_RE.findall(all_outputs)
+    }
+    expected_test_rows, expected_test_neg, expected_test_pos = split_matches["Test"]
+
+    cm_matches = TEST_CM_RE.findall(sec4_outputs)
+    parsed_cms = {
+        model_name: (int(tn), int(fp), int(fn), int(tp))
+        for model_name, tn, fp, fn, tp in cm_matches
+    }
+    assert set(parsed_cms.keys()) == {"XGBoost", "Keras MLP"}, (
+        f"Expected Section 4 confusion matrix counts for both models; found {parsed_cms}."
+    )
+    for model_name, (tn, fp, fn, tp) in parsed_cms.items():
+        assert tn + fp + fn + tp == expected_test_rows, (
+            f"{model_name} confusion matrix total ({tn + fp + fn + tp}) != test rows ({expected_test_rows})."
+        )
+        assert tn + fp == expected_test_neg and fn + tp == expected_test_pos, (
+            f"{model_name} confusion matrix class totals do not match test split "
+            f"(neg={expected_test_neg}, pos={expected_test_pos})."
+        )
+
+
+def test_section4_renders_confusion_matrices_and_roc_curves(
+    section4_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 4 renders side-by-side confusion matrices and overlaid ROC curves with diagonal baseline."""
+    sec4_code = "\n".join(str(c.source) for c in section4_cells if c.cell_type == "code")
+    sec4_images = collect_image_outputs(section4_cells)
+
+    assert "confusion_matrix" in sec4_code, "Section 4 must compute confusion matrices via sklearn."
+    assert "roc_curve" in sec4_code, "Section 4 must compute overlaid ROC curves via sklearn."
+    assert "test auc" in sec4_code.lower(), (
+        "Overlaid ROC curve figure must display Test AUC values in the legend."
+    )
+    assert "random classifier" in sec4_code.lower(), (
+        "Overlaid ROC curve figure must include the random-classifier diagonal baseline."
+    )
+    assert len(sec4_images) >= 2, (
+        f"Expected at least 2 rendered figures in Section 4 (confusion matrices + overlaid ROC curves), "
+        f"found {len(sec4_images)}."
+    )
+
+
+def test_section4_comparative_discussion_and_business_recommendations(
+    section4_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 4 provides a grounded English comparative discussion, recommendations, and limitations."""
+    sec4_markdown = "\n".join(
+        str(c.source) for c in section4_cells if c.cell_type == "markdown"
+    ).lower()
+
+    assert "placeholder" not in sec4_markdown, "Section 4 Markdown still contains placeholder text."
+    assert not re.search(r"\b(?:todo|tbd)\b", sec4_markdown), (
+        "Section 4 Markdown must not contain unfinished TODO/TBD markers."
+    )
+
+    required_topics = [
+        ("xgboost", "XGBoost comparison"),
+        ("mlp", "Keras MLP comparison"),
+        ("inductive bias", "tree-ensemble vs. neural-network inductive bias"),
+        ("regularization", "regularization discussion"),
+        ("interaction", "feature interactions discussion"),
+        ("recommendation", "practical business recommendations"),
+        ("limitation", "limitations discussion"),
+    ]
+    for keyword, description in required_topics:
+        assert keyword in sec4_markdown, (
+            f"Section 4 Markdown must cover {description} (missing keyword {keyword!r})."
+        )
+
+
+def test_final_deliverable_all_four_rubric_sections_and_total_plots(
+    executed_notebook: nbformat.NotebookNode,
+) -> None:
+    """Public notebook includes all four rubric sections in order and all required embedded plots."""
+    markdown_cells = [
+        (idx, str(c.source).lower())
+        for idx, c in enumerate(executed_notebook.cells)
+        if c.cell_type == "markdown"
+    ]
+
+    markers = [
+        "## section 1",
+        "## section 2",
+        "## section 3",
+        "### 3a",
+        "### 3b",
+        "## section 4",
+    ]
+    positions: list[int] = []
+    for marker in markers:
+        pos = next((idx for idx, text in markdown_cells if marker in text), None)
+        assert pos is not None, f"Missing required rubric section heading: {marker!r}."
+        positions.append(pos)
+
+    assert positions == sorted(positions), (
+        f"Rubric sections are out of order: {list(zip(markers, positions))}."
+    )
+
+    total_images = collect_image_outputs(executed_notebook.cells)
+    assert len(total_images) >= 10, (
+        f"Expected at least 10 rendered plots across Sections 1-4 "
+        f"(3 EDA + 2 Feature Selection + 2 XGBoost + 1 MLP + 2 Test Comparison), "
+        f"found {len(total_images)}."
     )
