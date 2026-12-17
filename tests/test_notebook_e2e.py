@@ -80,6 +80,14 @@ XGB_BEST_VAL_AUC_RE = re.compile(r"Best XGBoost validation ROC-AUC:\s*([\d.]+)")
 XGB_BEST_THRESHOLD_RE = re.compile(
     r"Best XGBoost validation threshold:\s*([\d.]+)\s*\|\s*Val F1:\s*([\d.]+)\s*\|\s*Val Precision:\s*([\d.]+)\s*\|\s*Val Recall:\s*([\d.]+)"
 )
+MLP_CLASS_WEIGHT_RE = re.compile(
+    r"Training MLP class_weight -> No Churn \(0\):\s*([\d.]+)\s*\|\s*Churn \(1\):\s*([\d.]+)"
+)
+MLP_CONFIG_COUNT_RE = re.compile(r"MLP tuning configurations evaluated:\s*(\d+)")
+MLP_BEST_VAL_AUC_RE = re.compile(r"Best MLP validation ROC-AUC:\s*([\d.]+)")
+MLP_BEST_THRESHOLD_RE = re.compile(
+    r"Best MLP validation threshold:\s*([\d.]+)\s*\|\s*Val F1:\s*([\d.]+)\s*\|\s*Val Precision:\s*([\d.]+)\s*\|\s*Val Recall:\s*([\d.]+)"
+)
 
 
 def strip_outputs(nb: nbformat.NotebookNode) -> nbformat.NotebookNode:
@@ -631,4 +639,135 @@ def test_section3a_xgboost_renders_learning_curve_and_feature_importance_plots(
     assert len(sec3a_images) >= 2, (
         f"Expected at least 2 rendered plots in Section 3A (learning curve + feature importances), "
         f"found {len(sec3a_images)}."
+    )
+
+
+@pytest.fixture(scope="module")
+def section3b_cells(executed_notebook: nbformat.NotebookNode) -> list[nbformat.NotebookNode]:
+    """Return cells belonging to Section 3B (Keras MLP), stopping before Section 4."""
+    return get_section_cells(
+        executed_notebook,
+        "### 3b",
+        stop_pattern=r"^##\s+section\s+\d+",
+    )
+
+
+def test_section3b_mlp_architecture_imbalance_callbacks_and_no_test_leakage(
+    section3b_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 3B documents MLP architecture, uses balanced class weights and callbacks, and avoids test leakage."""
+    sec3b_markdown = "\n".join(
+        str(c.source) for c in section3b_cells if c.cell_type == "markdown"
+    ).lower()
+    sec3b_code = "\n".join(
+        str(c.source) for c in section3b_cells if c.cell_type == "code"
+    )
+
+    for term in (
+        "dense",
+        "relu",
+        "batch normalization",
+        "dropout",
+        "sigmoid",
+        "binary cross-entropy",
+        "adam",
+        "class weight",
+    ):
+        assert term in sec3b_markdown, (
+            f"Section 3B Markdown must explain {term!r} in the custom MLP architecture justification."
+        )
+
+    assert "tensorflow" in sec3b_code or "keras" in sec3b_code, (
+        "Section 3B must implement the custom MLP using TensorFlow/Keras."
+    )
+    assert "BatchNormalization" in sec3b_code, (
+        "Section 3B custom MLP must include BatchNormalization layers."
+    )
+    assert "Dropout" in sec3b_code, (
+        "Section 3B custom MLP must include Dropout regularization."
+    )
+    assert "EarlyStopping" in sec3b_code and "restore_best_weights=True" in sec3b_code, (
+        "Section 3B must use EarlyStopping with restore_best_weights=True."
+    )
+    assert "ReduceLROnPlateau" in sec3b_code, (
+        "Section 3B must use ReduceLROnPlateau learning-rate scheduling."
+    )
+    assert "class_weight" in sec3b_code, (
+        "Section 3B must pass training-derived balanced class_weight during training."
+    )
+    assert "set_random_seed" in sec3b_code or "set_seed" in sec3b_code, (
+        "Section 3B must set reproducible TensorFlow/Keras random seeds."
+    )
+    assert not re.search(r"\b(?:X_test|y_test)\w*\b", sec3b_code), (
+        "Data leakage detected: held-out test split must remain completely untouched in Section 3B."
+    )
+
+
+def test_section3b_mlp_tuning_comparison_and_threshold_optimization(
+    section3b_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 3B tunes 4-6 MLP configs on validation and optimizes the validation threshold."""
+    sec3b_outputs = "\n".join(
+        collect_output_text(c) for c in section3b_cells if c.cell_type == "code"
+    )
+
+    weight_match = MLP_CLASS_WEIGHT_RE.search(sec3b_outputs)
+    assert weight_match is not None, (
+        "Expected training-derived balanced class_weight summary in Section 3B output."
+    )
+    w_neg = float(weight_match.group(1))
+    w_pos = float(weight_match.group(2))
+    assert 0.65 <= w_neg <= 0.72, (
+        f"Expected balanced class weight for class 0 near ~0.68, got {w_neg}."
+    )
+    assert 1.80 <= w_pos <= 1.95, (
+        f"Expected balanced class weight for class 1 near ~1.88, got {w_pos}."
+    )
+
+    cfg_match = MLP_CONFIG_COUNT_RE.search(sec3b_outputs)
+    assert cfg_match is not None, (
+        "Expected count of evaluated MLP tuning configurations in Section 3B output."
+    )
+    n_configs = int(cfg_match.group(1))
+    assert 4 <= n_configs <= 6, (
+        f"Expected 4 to 6 MLP hyperparameter configurations, got {n_configs}."
+    )
+
+    auc_match = MLP_BEST_VAL_AUC_RE.search(sec3b_outputs)
+    assert auc_match is not None, (
+        "Expected best MLP validation ROC-AUC summary in Section 3B output."
+    )
+    best_val_auc = float(auc_match.group(1))
+    assert 0.80 <= best_val_auc <= 0.95, (
+        f"Best MLP validation ROC-AUC ({best_val_auc}) outside sane bounds [0.80, 0.95]."
+    )
+
+    thr_match = MLP_BEST_THRESHOLD_RE.search(sec3b_outputs)
+    assert thr_match is not None, (
+        "Expected best MLP validation threshold and metrics summary in Section 3B output."
+    )
+    best_threshold = float(thr_match.group(1))
+    val_f1 = float(thr_match.group(2))
+    val_precision = float(thr_match.group(3))
+    val_recall = float(thr_match.group(4))
+    assert 0.15 <= best_threshold <= 0.85, (
+        f"Chosen MLP validation threshold ({best_threshold}) outside sane bounds [0.15, 0.85]."
+    )
+    for metric_name, metric_val in [
+        ("Val F1", val_f1),
+        ("Val Precision", val_precision),
+        ("Val Recall", val_recall),
+    ]:
+        assert 0.45 <= metric_val <= 0.95, (
+            f"Best MLP {metric_name} ({metric_val}) outside sane bounds [0.45, 0.95]."
+        )
+
+
+def test_section3b_mlp_renders_learning_curve_plots(
+    section3b_cells: list[nbformat.NotebookNode],
+) -> None:
+    """Section 3B renders training vs. validation loss and ROC-AUC learning-curve plots."""
+    sec3b_images = collect_image_outputs(section3b_cells)
+    assert len(sec3b_images) >= 1, (
+        f"Expected at least 1 rendered learning-curve figure in Section 3B, found {len(sec3b_images)}."
     )
